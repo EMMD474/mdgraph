@@ -1,0 +1,29 @@
+{
+  "name": "@emmd474/mdgraph",
+  "version": "0.1.0",
+  "description": "Scan a repo's markdown into a graph, visualize it in the browser, and expose it to AI agents over MCP.",
+  "type": "module",
+  "bin": {
+    "mdgraph": "./cli.mjs"
+  },
+  "files": [
+    "cli.mjs",
+    "scan.mjs",
+    "mcp-server.mjs",
+    "viewer.html",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "scan": "node cli.mjs scan",
+    "view": "node cli.mjs view",
+    "mcp": "node cli.mjs mcp"
+  },
+  "keywords": ["markdown", "graph", "visualization", "mcp", "documentation", "obsidian", "agents", "llm"],
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^3.25.0"
+  }
+}

@@ -1,0 +1,588 @@
+<!--
+  mdgraph — browser-first prototype
+  ---------------------------------
+  The `graphData` object below IS the schema. A real scanner would emit exactly
+  this shape (nodes + edges as plain data); this UI is just one renderer of it.
+  Swap graphData for scanner output and nothing else changes.
+
+  Schema
+  ------
+  node: {
+    id       : stable key (use the relative path)
+    label    : display name
+    path     : repo-relative path (what click-to-read opens)
+    type     : "root" | "ai" | "doc"      (drives color + typing-by-convention)
+    cluster  : folder or logical group    (for coloring / legend)
+    content  : raw markdown (so click-to-read has something to show)
+  }
+  edge: {
+    source     : node id that contains the link
+    target     : node id being linked to
+    sourceLine : 1-based line number where the link lives
+    context    : the raw markdown line holding the link (for edge-click)
+  }
+  Everything an insight needs (degree, in/out, orphan, reachability, word count)
+  is DERIVED from this at runtime — never stored. Keep the model dumb.
+-->
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
+
+<style>
+  :root {
+    --ink:      #0b0e13;
+    --panel:    #12171f;
+    --panel-2:  #171d27;
+    --line:     #232b38;
+    --line-hi:  #313c4d;
+    --text:     #cdd6e2;
+    --muted:    #7b8695;
+    --root:     #f2b13c;
+    --ai:       #38c6c0;
+    --doc:      #9a8cf2;
+    --orphan:   #5c6675;
+    --danger:   #e0645f;
+    --mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, monospace;
+    --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--ink);
+    color: var(--text);
+    font-family: var(--sans);
+    overflow: hidden;
+  }
+
+  .app {
+    display: grid;
+    grid-template-columns: 232px 1fr 340px;
+    grid-template-rows: 100vh;
+  }
+  @media (max-width: 900px) {
+    .app { grid-template-columns: 1fr; grid-template-rows: auto 55vh auto; overflow: auto; height: auto; }
+    body { overflow: auto; }
+  }
+
+  /* ---------- rails ---------- */
+  .rail {
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    padding: 20px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    overflow: auto;
+  }
+  .inspector {
+    background: var(--panel);
+    border-right: none;
+    border-left: 1px solid var(--line);
+  }
+
+  .brand { display: flex; align-items: baseline; gap: 9px; }
+  .brand h1 {
+    font-size: 17px; letter-spacing: -0.02em; margin: 0; font-weight: 650;
+  }
+  .brand .dot { width: 8px; height: 8px; border-radius: 2px; background: var(--root);
+    box-shadow: 0 0 10px var(--root); transform: translateY(-1px); }
+  .brand small { display:block; color: var(--muted); font-family: var(--mono);
+    font-size: 10.5px; letter-spacing: 0.02em; margin-top: 3px; }
+
+  .eyebrow {
+    font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--muted); margin: 0 0 10px;
+  }
+
+  .legend { display: flex; flex-direction: column; gap: 9px; }
+  .legend .row { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+  .swatch { width: 11px; height: 11px; border-radius: 50%; flex: none; }
+  .swatch.orphan { background: transparent; border: 1.5px dashed var(--orphan); }
+
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 1px;
+    background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .stat { background: var(--panel-2); padding: 11px 12px; }
+  .stat .n { font-family: var(--mono); font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+  .stat .k { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+
+  .trace-btn {
+    width: 100%; text-align: left; cursor: pointer;
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--line-hi); border-radius: 8px;
+    padding: 11px 13px; font-family: var(--sans); font-size: 12.5px;
+    display: flex; align-items: center; gap: 9px; transition: border-color .15s, background .15s;
+  }
+  .trace-btn:hover { border-color: var(--ai); }
+  .trace-btn[data-on="1"] { background: rgba(56,198,192,.10); border-color: var(--ai); color: #d6f6f4; }
+  .trace-btn .ti { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+  .trace-btn[data-on="1"] .ti { background: var(--ai); box-shadow: 0 0 8px var(--ai); }
+  .hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
+
+  /* ---------- graph ---------- */
+  .stage { position: relative; background:
+      radial-gradient(1200px 700px at 50% 42%, #0f141c 0%, var(--ink) 70%); }
+  svg { width: 100%; height: 100%; display: block; }
+
+  .link { stroke: var(--line-hi); stroke-width: 1.4px; }
+  .link.hit { stroke: transparent; stroke-width: 12px; cursor: pointer; }
+  .link.sel { stroke: var(--root); stroke-width: 2.2px; }
+  .node-dot { cursor: pointer; stroke: var(--ink); stroke-width: 2px; }
+  .node-dot.sel { stroke: #fff; stroke-width: 2.5px; }
+  .node-label { font-family: var(--mono); font-size: 11px; fill: var(--text);
+    pointer-events: none; user-select: none; }
+  .dim { opacity: 0.14; transition: opacity .25s; }
+  .lit { opacity: 1; transition: opacity .25s; }
+  .pulse { animation: pulse 2.4s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { filter: none; } 50% { filter: drop-shadow(0 0 6px currentColor); } }
+  @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+
+  .stage-tip {
+    position: absolute; left: 16px; bottom: 14px; font-family: var(--mono);
+    font-size: 10.5px; color: var(--muted); letter-spacing: .02em;
+  }
+
+  /* ---------- inspector ---------- */
+  .insp-pad { padding: 20px 18px; overflow: auto; height: 100%; }
+  .empty { color: var(--muted); font-size: 13px; line-height: 1.6; margin-top: 8px; }
+  .empty b { color: var(--text); font-weight: 600; }
+
+  .node-title { display:flex; align-items:center; gap: 10px; margin: 4px 0 2px; }
+  .node-title .tdot { width: 12px; height: 12px; border-radius: 50%; flex:none; }
+  .node-title h2 { margin: 0; font-size: 16px; font-family: var(--mono); letter-spacing: -0.01em; font-weight: 600; }
+  .node-path { font-family: var(--mono); font-size: 11px; color: var(--muted); margin: 0 0 16px; }
+  .badge { display:inline-block; font-family: var(--mono); font-size: 10px; letter-spacing: .06em;
+    text-transform: uppercase; padding: 3px 7px; border-radius: 5px; border: 1px solid var(--line-hi); }
+
+  .facts { display: grid; grid-template-columns: 1fr 1fr; gap: 1px;
+    background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; margin: 6px 0 18px; }
+  .fact { background: var(--panel-2); padding: 10px 12px; }
+  .fact .n { font-family: var(--mono); font-size: 17px; font-weight: 600; }
+  .fact .k { font-size: 10px; color: var(--muted); margin-top: 1px; letter-spacing: .02em; }
+  .fact .n.warn { color: var(--danger); }
+  .fact .n.ok   { color: var(--ai); }
+
+  .reach-tag { font-size: 11.5px; padding: 8px 11px; border-radius: 7px; margin-bottom: 16px; line-height: 1.45; }
+  .reach-tag.yes { background: rgba(56,198,192,.10); border: 1px solid rgba(56,198,192,.35); color:#cdeeec; }
+  .reach-tag.no  { background: rgba(224,100,95,.09); border: 1px solid rgba(224,100,95,.30); color:#f0cecc; }
+
+  .read-head { display:flex; align-items:center; justify-content: space-between; margin: 4px 0 8px; }
+  .reader {
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.65; color: #b7c1d0;
+    background: var(--ink); border: 1px solid var(--line); border-radius: 8px;
+    padding: 13px 14px; white-space: pre-wrap; max-height: 320px; overflow: auto;
+  }
+  .reader .h { color: var(--text); font-weight: 700; }
+  .reader .lnk { color: var(--ai); }
+
+  /* edge view */
+  .edge-flow { display:flex; align-items:center; gap: 10px; font-family: var(--mono);
+    font-size: 13px; margin: 6px 0 16px; flex-wrap: wrap; }
+  .edge-flow .arrow { color: var(--muted); }
+  .edge-flow .chip { padding: 5px 9px; border-radius: 6px; border: 1px solid var(--line-hi); }
+  .ctx-label { font-family: var(--mono); font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin: 0 0 7px; }
+  .ctx {
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.6;
+    background: var(--ink); border: 1px solid var(--line); border-left: 2px solid var(--root);
+    border-radius: 6px; padding: 11px 13px; color:#b7c1d0; white-space: pre-wrap;
+  }
+  .ctx .lnk { color: var(--ai); }
+  .ctx .ln { color: var(--muted); user-select:none; margin-right: 12px; }
+</style>
+
+<div class="app">
+  <!-- left rail -->
+  <aside class="rail">
+    <div>
+      <div class="brand">
+        <span class="dot"></span>
+        <div>
+          <h1>mdgraph</h1>
+          <small>repo doc map · prototype</small>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <p class="eyebrow">Node types</p>
+      <div class="legend">
+        <div class="row"><span class="swatch" style="background:var(--root)"></span> Root (README)</div>
+        <div class="row"><span class="swatch" style="background:var(--ai)"></span> AI config</div>
+        <div class="row"><span class="swatch" style="background:var(--doc)"></span> Doc</div>
+        <div class="row"><span class="swatch orphan"></span> Orphan (no links)</div>
+      </div>
+    </div>
+
+    <div>
+      <p class="eyebrow">Repo</p>
+      <div class="stats" id="stats"></div>
+    </div>
+
+    <div>
+      <p class="eyebrow">Context reachability</p>
+      <button class="trace-btn" id="traceBtn" data-on="0">
+        <span class="ti"></span><span id="traceLabel">Trace from README</span>
+      </button>
+      <p class="hint" style="margin-top:9px">
+        Dims every doc an agent could <i>not</i> reach by following links from the selected
+        node. This is the thing Obsidian-clones don't do — pick a node, then toggle.
+      </p>
+    </div>
+
+    <div style="margin-top:auto">
+      <p class="hint">Click a <b style="color:var(--text)">node</b> to read it · click an
+      <b style="color:var(--text)">edge</b> to see the link that formed it · drag to rearrange.</p>
+    </div>
+  </aside>
+
+  <!-- graph -->
+  <main class="stage">
+    <svg id="svg"></svg>
+    <div class="stage-tip">scroll = zoom · drag background = pan</div>
+  </main>
+
+  <!-- inspector -->
+  <aside class="rail inspector">
+    <div class="insp-pad" id="inspector">
+      <p class="eyebrow">Inspector</p>
+      <p class="empty">Nothing selected.<br><br>Pick a <b>node</b> for insights and its
+      contents, or an <b>edge</b> to see exactly where one file references another.</p>
+    </div>
+  </aside>
+</div>
+
+<script>
+/* =====================================================================
+   THE SCHEMA, POPULATED  — replace this block with real scanner output
+   ===================================================================== */
+/* When served by `mdgraph view`, the CLI injects window.__GRAPH__ with real
+   scanned data. Opened as a plain file, it falls back to this sample. */
+const graphData = (typeof window !== "undefined" && window.__GRAPH__) || {
+  nodes: [
+    { id: "README.md", label: "README.md", path: "README.md", type: "root", cluster: "/",
+      content:
+`# Zambia MNO Infrastructure Study
+
+Working notes and analysis on mobile network operators, tower
+equipment, spectrum and the load-shedding problem.
+
+## Start here
+- Agent instructions: [AGENTS.md](./AGENTS.md)
+- System design: [architecture](./ARCHITECTURE.md)
+
+Everything else hangs off those two.` },
+
+    { id: "AGENTS.md", label: "AGENTS.md", path: "AGENTS.md", type: "ai", cluster: "/",
+      content:
+`# Agent Instructions
+
+Shared context for any AI agent working in this repo.
+
+Model-specific overrides live in [CLAUDE.md](./CLAUDE.md).
+
+- Prefer markdown for anything an agent must re-read.
+- Keep files under ~400 lines so they fit a context window.` },
+
+    { id: "CLAUDE.md", label: "CLAUDE.md", path: "CLAUDE.md", type: "ai", cluster: "/",
+      content:
+`# CLAUDE.md
+
+Claude-specific notes. Inherits everything in AGENTS.md.
+
+- When editing research docs, cite the source file.
+- Don't reformat tables in docs/ — they're hand-aligned.` },
+
+    { id: "ARCHITECTURE.md", label: "ARCHITECTURE.md", path: "ARCHITECTURE.md", type: "doc", cluster: "/",
+      content:
+`# Architecture
+
+How the research is organised.
+
+Raw findings feed into [network tower research](./docs/network-tower-research.md),
+which is the hub for the operator-level detail.` },
+
+    { id: "docs/network-tower-research.md", label: "network-tower-research.md",
+      path: "docs/network-tower-research.md", type: "doc", cluster: "docs",
+      content:
+`# Network & Tower Research
+
+Operator-by-operator breakdown of tower equipment and towerco
+ownership (IHS, Infratel).
+
+See the [MNO analysis](./mno-analysis.md) for the competitive
+picture, and [spectrum & power](./spectrum-power.md) for the
+load-shedding constraint.` },
+
+    { id: "docs/mno-analysis.md", label: "mno-analysis.md",
+      path: "docs/mno-analysis.md", type: "doc", cluster: "docs",
+      content:
+`# MNO Analysis
+
+MTN, Airtel, Zamtel — subscriber share, spectrum holdings,
+rollout posture. Terminal node: nothing links out from here yet.` },
+
+    { id: "docs/spectrum-power.md", label: "spectrum-power.md",
+      path: "docs/spectrum-power.md", type: "doc", cluster: "docs",
+      content:
+`# Spectrum & Power
+
+Spectrum allocations per operator, plus the ZESCO load-shedding
+schedule and its effect on tower uptime / diesel backup cost.` },
+
+    { id: "NOTES.md", label: "NOTES.md", path: "NOTES.md", type: "doc", cluster: "/",
+      content:
+`# Scratch notes
+
+Loose thoughts, not linked from anywhere yet. This is what an
+'orphan' looks like — the tool flags it so it doesn't get lost.` },
+  ],
+  edges: [
+    { source: "README.md",        target: "AGENTS.md",       sourceLine: 6,
+      context: "- Agent instructions: [AGENTS.md](./AGENTS.md)" },
+    { source: "README.md",        target: "ARCHITECTURE.md", sourceLine: 7,
+      context: "- System design: [architecture](./ARCHITECTURE.md)" },
+    { source: "AGENTS.md",        target: "CLAUDE.md",       sourceLine: 5,
+      context: "Model-specific overrides live in [CLAUDE.md](./CLAUDE.md)." },
+    { source: "ARCHITECTURE.md",  target: "docs/network-tower-research.md", sourceLine: 5,
+      context: "Raw findings feed into [network tower research](./docs/network-tower-research.md)," },
+    { source: "docs/network-tower-research.md", target: "docs/mno-analysis.md", sourceLine: 6,
+      context: "See the [MNO analysis](./mno-analysis.md) for the competitive" },
+    { source: "docs/network-tower-research.md", target: "docs/spectrum-power.md", sourceLine: 7,
+      context: "picture, and [spectrum & power](./spectrum-power.md) for the" },
+  ],
+};
+
+/* =====================================================================
+   DERIVED — insights are computed, never stored
+   ===================================================================== */
+const COLOR = { root: "#f2b13c", ai: "#38c6c0", doc: "#9a8cf2", orphan: "#5c6675" };
+const byId = Object.fromEntries(graphData.nodes.map(n => [n.id, n]));
+
+function degree(id) {
+  let inb = 0, out = 0;
+  for (const e of graphData.edges) { if (e.source === id) out++; if (e.target === id) inb++; }
+  return { inb, out, total: inb + out };
+}
+function isOrphan(id) { return degree(id).total === 0; }
+function nodeColor(n) { return isOrphan(n.id) ? COLOR.orphan : COLOR[n.type]; }
+function wordCount(txt) { return (txt.trim().match(/\S+/g) || []).length; }
+
+// BFS over DIRECTED edges → what is reachable *from* a node (its context set)
+function reachableFrom(startId) {
+  const seen = new Set([startId]), q = [startId];
+  while (q.length) {
+    const cur = q.shift();
+    for (const e of graphData.edges)
+      if (e.source === cur && !seen.has(e.target)) { seen.add(e.target); q.push(e.target); }
+  }
+  return seen;
+}
+const ROOT_ID = graphData.nodes.find(n => n.type === "root")?.id;
+
+/* ---------- left-rail stats ---------- */
+(function stats() {
+  const orphans = graphData.nodes.filter(n => isOrphan(n.id)).length;
+  const reach = reachableFrom(ROOT_ID).size;
+  const rows = [
+    ["files", graphData.nodes.length],
+    ["links", graphData.edges.length],
+    ["orphans", orphans],
+    ["reachable", reach + "/" + graphData.nodes.length],
+  ];
+  document.getElementById("stats").innerHTML = rows
+    .map(([k, n]) => `<div class="stat"><div class="n">${n}</div><div class="k">${k}</div></div>`)
+    .join("");
+})();
+
+/* =====================================================================
+   RENDER — d3 force sim over SVG (this whole block is swappable)
+   ===================================================================== */
+const svg = d3.select("#svg");
+const stage = document.querySelector(".stage");
+let W = stage.clientWidth, H = stage.clientHeight;
+
+const root = svg.append("g");
+svg.append("defs").html(`
+  <marker id="arrow" viewBox="0 -5 10 10" refX="20" refY="0" markerWidth="6"
+          markerHeight="6" orient="auto">
+    <path d="M0,-4L9,0L0,4" fill="#313c4d"></path>
+  </marker>`);
+
+const nodes = graphData.nodes.map(n => ({ ...n }));
+const links = graphData.edges.map(e => ({ ...e }));
+
+const sim = d3.forceSimulation(nodes)
+  .force("link", d3.forceLink(links).id(d => d.id).distance(120).strength(0.5))
+  .force("charge", d3.forceManyBody().strength(-620))
+  .force("collide", d3.forceCollide(34))
+  .force("x", d3.forceX(W / 2).strength(0.05))
+  .force("y", d3.forceY(H / 2).strength(0.05));
+
+// pin the root to the centre — "README at the centre" is a layout choice, made here
+const rootNode = nodes.find(n => n.id === ROOT_ID);
+rootNode.fx = W / 2; rootNode.fy = H / 2;
+
+// edges: a visible line + a fat invisible hit line
+const linkG = root.append("g");
+const linkSel = linkG.selectAll("g").data(links).join("g");
+linkSel.append("line").attr("class", "link").attr("marker-end", "url(#arrow)");
+linkSel.append("line").attr("class", "link hit")
+  .on("click", (ev, d) => { ev.stopPropagation(); selectEdge(d); });
+
+// nodes
+const nodeG = root.append("g");
+const nodeSel = nodeG.selectAll("g").data(nodes).join("g")
+  .call(d3.drag()
+    .on("start", (ev, d) => { if (!ev.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
+    .on("drag",  (ev, d) => { d.fx = ev.x; d.fy = ev.y; })
+    .on("end",   (ev, d) => { if (!ev.active) sim.alphaTarget(0);
+                              if (d.id !== ROOT_ID) { d.fx = null; d.fy = null; } }));
+
+nodeSel.append("circle")
+  .attr("class", d => "node-dot" + (isOrphan(d.id) ? " orphan" : ""))
+  .attr("r", d => d.type === "root" ? 15 : 9 + degree(d.id).total)
+  .attr("fill", nodeColor)
+  .attr("stroke-dasharray", d => isOrphan(d.id) ? "3 3" : null)
+  .style("color", nodeColor)
+  .on("click", (ev, d) => { ev.stopPropagation(); selectNode(d); });
+
+nodeSel.append("text")
+  .attr("class", "node-label").attr("x", 0)
+  .attr("y", d => (d.type === "root" ? 15 : 9 + degree(d.id).total) + 15)
+  .attr("text-anchor", "middle").text(d => d.label);
+
+sim.on("tick", () => {
+  linkSel.selectAll("line")
+    .attr("x1", d => d.source.x).attr("y1", d => d.source.y)
+    .attr("x2", d => d.target.x).attr("y2", d => d.target.y);
+  nodeSel.attr("transform", d => `translate(${d.x},${d.y})`);
+});
+
+// zoom / pan
+svg.call(d3.zoom().scaleExtent([0.3, 3]).on("zoom", ev => root.attr("transform", ev.transform)));
+svg.on("click", clearSelection);
+
+/* =====================================================================
+   INTERACTION — node insights + read, edge context, reachability trace
+   ===================================================================== */
+const insp = document.getElementById("inspector");
+let traceOn = false, traceSource = ROOT_ID;
+
+function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+// tiny markdown-ish highlighter for the reader pane (headings + links only)
+function fmt(md) {
+  return esc(md)
+    .replace(/^(#{1,6} .*)$/gm, '<span class="h">$1</span>')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '[<span class="lnk">$1</span>]($2)');
+}
+
+function selectNode(d) {
+  svg.selectAll(".node-dot").classed("sel", n => n.id === d.id);
+  svg.selectAll(".link").classed("sel", false);
+  traceSource = d.id;
+  applyTrace();
+
+  const deg = degree(d.id), orphan = isOrphan(d.id);
+  const reachSet = reachableFrom(ROOT_ID);
+  const inContext = reachSet.has(d.id);
+
+  insp.innerHTML = `
+    <p class="eyebrow">Node</p>
+    <div class="node-title">
+      <span class="tdot" style="background:${nodeColor(d)}"></span>
+      <h2>${esc(d.label)}</h2>
+    </div>
+    <p class="node-path">${esc(d.path)}</p>
+    <span class="badge" style="color:${nodeColor(d)};border-color:${nodeColor(d)}44">
+      ${orphan ? "orphan" : d.type}</span>
+    <span class="badge" style="margin-left:6px">cluster: ${esc(d.cluster)}</span>
+
+    <div class="facts">
+      <div class="fact"><div class="n">${deg.total}</div><div class="k">connections</div></div>
+      <div class="fact"><div class="n">${wordCount(d.content)}</div><div class="k">words</div></div>
+      <div class="fact"><div class="n">${deg.inb}</div><div class="k">linked from</div></div>
+      <div class="fact"><div class="n">${deg.out}</div><div class="k">links out</div></div>
+    </div>
+
+    <div class="reach-tag ${inContext ? "yes" : "no"}">
+      ${inContext
+        ? "In the README context graph — an agent starting at README can reach this by following links."
+        : "Unreachable from README. An agent reading top-down would never load this file."}
+    </div>
+
+    <div class="read-head">
+      <p class="ctx-label" style="margin:0">Contents</p>
+      <span class="badge">read</span>
+    </div>
+    <div class="reader">${fmt(d.content)}</div>
+  `;
+}
+
+function selectEdge(e) {
+  svg.selectAll(".node-dot").classed("sel", false);
+  svg.selectAll(".link").classed("sel", false);
+  // highlight just this edge's visible line
+  linkSel.filter(d => d === e).select(".link:not(.hit)").classed("sel", true);
+
+  const s = byId[e.source.id || e.source], t = byId[e.target.id || e.target];
+  const ctxHtml = esc(e.context).replace(/\[([^\]]+)\]\(([^)]+)\)/g,
+    '[<span class="lnk">$1</span>]($2)');
+
+  insp.innerHTML = `
+    <p class="eyebrow">Edge · link</p>
+    <div class="edge-flow">
+      <span class="chip" style="color:${nodeColor(s)}">${esc(s.label)}</span>
+      <span class="arrow">→</span>
+      <span class="chip" style="color:${nodeColor(t)}">${esc(t.label)}</span>
+    </div>
+    <p class="hint" style="margin:-8px 0 16px">
+      <b style="color:var(--text)">${esc(s.label)}</b> references
+      <b style="color:var(--text)">${esc(t.label)}</b>. This is where the connection comes from —
+      not the folder, the actual link in the text.</p>
+
+    <p class="ctx-label">${esc(s.path)} · line ${e.sourceLine}</p>
+    <div class="ctx"><span class="ln">${e.sourceLine}</span>${ctxHtml}</div>
+  `;
+}
+
+function clearSelection() {
+  svg.selectAll(".node-dot").classed("sel", false);
+  svg.selectAll(".link").classed("sel", false);
+  insp.innerHTML = `
+    <p class="eyebrow">Inspector</p>
+    <p class="empty">Nothing selected.<br><br>Pick a <b>node</b> for insights and its
+    contents, or an <b>edge</b> to see exactly where one file references another.</p>`;
+}
+
+/* ---------- reachability trace ---------- */
+const traceBtn = document.getElementById("traceBtn");
+const traceLabel = document.getElementById("traceLabel");
+traceBtn.addEventListener("click", () => { traceOn = !traceOn; applyTrace(); });
+
+function applyTrace() {
+  traceBtn.dataset.on = traceOn ? "1" : "0";
+  const srcLabel = byId[traceSource].label;
+  traceLabel.textContent = traceOn ? `Tracing from ${srcLabel}` : `Trace from ${srcLabel}`;
+
+  if (!traceOn) {
+    nodeSel.classed("dim", false).classed("lit", false).classed("pulse", false);
+    linkSel.classed("dim", false);
+    return;
+  }
+  const reach = reachableFrom(traceSource);
+  nodeSel.classed("dim", d => !reach.has(d.id))
+         .classed("lit", d => reach.has(d.id))
+         .classed("pulse", d => reach.has(d.id));
+  linkSel.classed("dim", d =>
+    !(reach.has(d.source.id || d.source) && reach.has(d.target.id || d.target)));
+}
+
+/* keep root centred on resize */
+window.addEventListener("resize", () => {
+  W = stage.clientWidth; H = stage.clientHeight;
+  rootNode.fx = W / 2; rootNode.fy = H / 2;
+  sim.force("x", d3.forceX(W / 2).strength(0.05)).force("y", d3.forceY(H / 2).strength(0.05));
+  sim.alpha(0.3).restart();
+});
+</script>
