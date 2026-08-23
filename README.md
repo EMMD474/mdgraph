@@ -2,7 +2,7 @@
 
 Scan a repo's markdown into a graph, **visualize** it in the browser, and **expose** it to Claude (or any MCP host) as a navigation index.
 
-One data model — `{ nodes, edges }` — with three consumers:
+One data model — `{ nodes, edges }` — with three consumer(s):
 
 ```
               scan  (the only hard part)
